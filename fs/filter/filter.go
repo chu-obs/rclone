@@ -458,6 +458,19 @@ func (f *Filter) IncludeRemote(remote string) bool {
 	return f.fileRules.include(remote)
 }
 
+// IncludeUploadPath reports whether a source-relative path and its parents pass the path filters.
+func (f *Filter) IncludeUploadPath(remote string) bool {
+	if !f.IncludeRemote(remote) {
+		return false
+	}
+	for dir := path.Dir(remote); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		if !f.dirRules.include(dir + "/") {
+			return false
+		}
+	}
+	return true
+}
+
 // ListContainsExcludeFile checks if exclude file is present in the list.
 func (f *Filter) ListContainsExcludeFile(entries fs.DirEntries) bool {
 	if len(f.Opt.ExcludeFile) == 0 {

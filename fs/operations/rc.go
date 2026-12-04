@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/rc"
@@ -198,6 +201,28 @@ func rcMoveOrCopyFile(ctx context.Context, in rc.Params, cp bool) (out rc.Params
 }
 
 func init() {
+	rc.Add(rc.Call{
+		Path:  "operations/filteruploadpaths",
+		Title: "Check upload paths against active file and directory filter rules",
+		Help:  "Pass paths as an array of source-relative paths. Returns the paths that are allowed.",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			var paths []string
+			if err := in.GetStruct("paths", &paths); err != nil {
+				return nil, err
+			}
+			allowed := make([]string, 0, len(paths))
+			active := filter.GetConfig(ctx)
+			for _, name := range paths {
+				if !validUploadPath(name) {
+					return nil, fmt.Errorf("invalid upload path %q", name)
+				}
+				if active.IncludeUploadPath(name) {
+					allowed = append(allowed, name)
+				}
+			}
+			return rc.Params{"paths": allowed}, nil
+		},
+	})
 	for _, op := range []struct {
 		name         string
 		title        string
@@ -213,7 +238,7 @@ func init() {
 		{name: "delete", title: "Remove files in the path", noRemote: true},
 		{name: "deletefile", title: "Remove the single file pointed to"},
 		{name: "copyurl", title: "Copy the URL to the object", help: "- url - string, URL to read from\n - autoFilename - boolean, set to true to retrieve destination file name from url\n"},
-		{name: "uploadfile", title: "Upload file using multiform/form-data", help: "- each part in body represents a file to be uploaded\n", needsRequest: true, noCommand: true},
+		{name: "uploadfile", title: "Upload file using multiform/form-data", help: "- each part in body represents a file to be uploaded\n- uploadPath - optional source-relative path for a single file\n- applyFilters - apply the active path filters and return the skipped file count (default false)\n", needsRequest: true, noCommand: true},
 		{name: "cleanup", title: "Remove trashed files in the remote or path", noRemote: true},
 		{name: "settier", title: "Changes storage tier or class on all files in the path", noRemote: true},
 		{name: "settierfile", title: "Changes storage tier or class on the single file pointed to", noCommand: true},
@@ -238,6 +263,10 @@ func init() {
 ` + remote + op.help + "\n" + command,
 		})
 	}
+}
+
+func validUploadPath(name string) bool {
+	return name != "." && iofs.ValidPath(name) && !strings.ContainsAny(name, "\\\x00") && filepath.IsLocal(filepath.FromSlash(name))
 }
 
 // Run a single command, e.g. Mkdir
@@ -307,19 +336,47 @@ func rcSingleCommand(ctx context.Context, in rc.Params, name string, noRemote bo
 		if err != nil {
 			return nil, err
 		}
+		uploadPath, err := in.GetString("uploadPath")
+		if rc.NotErrParamNotFound(err) {
+			return nil, err
+		}
+		if uploadPath != "" && !validUploadPath(uploadPath) {
+			return nil, fmt.Errorf("invalid upload path %q", uploadPath)
+		}
+		applyFilters, err := in.GetBool("applyFilters")
+		if rc.NotErrParamNotFound(err) {
+			return nil, err
+		}
 
 		if strings.HasPrefix(mediaType, "multipart/") {
 			mr := multipart.NewReader(request.Body, params["boundary"])
+			active := filter.GetConfig(ctx)
+			fileCount, skipped := 0, 0
 			for {
 				p, err := mr.NextPart()
 				if err == io.EOF {
+					if applyFilters {
+						return rc.Params{"skipped": skipped}, nil
+					}
 					return nil, nil
 				}
 				if err != nil {
 					return nil, err
 				}
-				if p.FileName() != "" {
-					obj, err := Rcat(ctx, f, path.Join(remote, p.FileName()), p, time.Now(), nil)
+				if name := p.FileName(); name != "" {
+					fileCount++
+					if uploadPath != "" {
+						if fileCount > 1 || path.Base(uploadPath) != name {
+							return nil, errors.New("uploadPath requires one file with the corresponding name")
+						}
+						name = uploadPath
+					}
+					if applyFilters && !active.IncludeUploadPath(name) {
+						fs.DebugfCtx(ctx, name, "Skipped by upload filters")
+						skipped++
+						continue
+					}
+					obj, err := Rcat(ctx, f, path.Join(remote, name), p, time.Now(), nil)
 					if err != nil {
 						return nil, err
 					}

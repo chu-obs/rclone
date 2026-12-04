@@ -16,6 +16,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
@@ -569,7 +570,68 @@ func TestRcFsInfo(t *testing.T) {
 
 }
 
-// operations/uploadfile : Tests if upload file succeeds
+func TestUploadFileFilters(t *testing.T) {
+	r, call := rcNewRun(t, "operations/uploadfile")
+	ctx, active := filter.AddConfig(context.Background())
+	require.NoError(t, active.Add(false, "node_modules/**"))
+	require.NoError(t, active.Add(false, "~$*"))
+
+	upload := func(name, destination string, options rc.Params) (rc.Params, error) {
+		t.Helper()
+		body, contentType, _, err := rest.MultipartUpload(ctx, strings.NewReader("example"), url.Values{}, "file", name, "text/plain")
+		require.NoError(t, err)
+		request := httptest.NewRequest(http.MethodPost, "/", body)
+		request.Header.Set("Content-Type", contentType)
+		in := rc.Params{"_request": request, "fs": r.FremoteName, "remote": destination}
+		for key, value := range options {
+			in[key] = value
+		}
+		return call.Fn(ctx, in)
+	}
+
+	out, err := upload("~$notes.txt", "legacy", nil)
+	require.NoError(t, err)
+	assert.Empty(t, out)
+	_, err = r.Fremote.NewObject(ctx, "legacy/~$notes.txt")
+	require.NoError(t, err)
+
+	out, err = upload("~$notes.txt", "filtered", rc.Params{"applyFilters": true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, out["skipped"])
+	_, err = r.Fremote.NewObject(ctx, "filtered/~$notes.txt")
+	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	out, err = upload("package.js", "filtered", rc.Params{"applyFilters": "true", "uploadPath": "src/node_modules/package.js"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, out["skipped"])
+	_, err = r.Fremote.NewObject(ctx, "filtered/src/node_modules/package.js")
+	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	out, err = upload("main.go", "filtered", rc.Params{"applyFilters": true, "uploadPath": "src/main.go"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, out["skipped"])
+	_, err = r.Fremote.NewObject(ctx, "filtered/src/main.go")
+	require.NoError(t, err)
+
+	_, err = upload("test.txt", "filtered", rc.Params{"uploadPath": "../test.txt"})
+	require.ErrorContains(t, err, "invalid upload path")
+}
+
+func TestFilterUploadPaths(t *testing.T) {
+	call := rc.Calls.Get("operations/filteruploadpaths")
+	require.NotNil(t, call)
+	ctx, active := filter.AddConfig(context.Background())
+	require.NoError(t, active.Add(false, "node_modules/**"))
+	require.NoError(t, active.Add(false, "cache/"))
+
+	out, err := call.Fn(ctx, rc.Params{"paths": []string{"文档.docx", "src/main.go", "src/node_modules/index.js", "src/cache/temp"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"文档.docx", "src/main.go"}, out["paths"])
+
+	_, err = call.Fn(ctx, rc.Params{"paths": []string{"/invalid"}})
+	require.ErrorContains(t, err, "invalid upload path")
+}
+
 func TestUploadFile(t *testing.T) {
 	r, call := rcNewRun(t, "operations/uploadfile")
 	ctx := context.Background()
